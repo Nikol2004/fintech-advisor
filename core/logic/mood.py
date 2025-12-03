@@ -1,98 +1,96 @@
+# core/logic/mood.py
+
+import numpy as np
 import pandas as pd
 
-def price_mood_from_prices(df: pd.DataFrame) -> float:
+
+def price_mood_from_prices(df: pd.DataFrame, lookback: int = 20) -> float:
     """
-    Compute a simple price-based mood in [-1, 1].
-    Uses last 5-day return and 20-day volatility.
+    Compute a simple 'price mood' score in [-1, 1] based on:
+      - recent momentum
+      - moving-average trend
+      - volatility (high vol = more negative)
+
+    df must contain a 'Close' column.
     """
-    if df is None or df.empty or "Close" not in df.columns:
+    if "Close" not in df.columns:
         return 0.0
 
     close = df["Close"].dropna()
-    if len(close) < 6:
+    if len(close) < lookback + 5:
+        # not enough data → neutral
         return 0.0
 
-    # 5-day return (scalar float)
-    r_5 = float(close.iloc[-1] / close.iloc[-6] - 1.0)
+    # --- Momentum (last lookback days) ---
+    last_price = float(close.iloc[-1])
+    past_price = float(close.iloc[-lookback])
+    momentum = (last_price - past_price) / past_price  # e.g. +0.10 = +10%
+    # scale with tanh so extreme moves don't explode
+    momentum_score = float(np.tanh(momentum * 5.0))  # in approx [-1, 1]
 
-    # daily returns
-    daily_ret = close.pct_change().dropna()
-    if len(daily_ret) == 0:
-        return 0.0
-
-    # 20-day volatility (scalar float)
-    if len(daily_ret) >= 20:
-        vol_20 = float(daily_ret.tail(20).std())
+    # --- Trend via moving averages ---
+    ma_short = float(close.rolling(lookback).mean().iloc[-1])
+    if len(close) >= lookback * 2:
+        ma_long = float(close.rolling(lookback * 2).mean().iloc[-1])
     else:
-        vol_20 = float(daily_ret.std())
+        ma_long = ma_short
 
-    # map 5-day return to roughly [-1, 1]
-    # about -10% -> -1, +10% -> +1
-    price_score = r_5 / 0.10
-    if price_score > 1.0:
-        price_score = 1.0
-    if price_score < -1.0:
-        price_score = -1.0
-
-    # penalize if volatility is very high (very jumpy market)
-    if vol_20 > 0.05:
-        price_score *= 0.7
-
-    return float(round(price_score, 2))
-
-
-def blend_mood(price_score: float, news_sentiment: float):
-    """
-    Blend price mood and news sentiment into a single mood score and label.
-    Both inputs expected in about [-1, 1].
-    """
-    combined = (price_score + news_sentiment) / 2.0
-
-    if combined > 0.3:
-        label = "Bullish"
-    elif combined < -0.3:
-        label = "Bearish"
+    # small buffer to avoid noise
+    if ma_short > ma_long * 1.01:
+        trend_score = 1.0    # clear uptrend
+    elif ma_short < ma_long * 0.99:
+        trend_score = -1.0   # clear downtrend
     else:
-        label = "Neutral"
+        trend_score = 0.0    # sideways / unclear
 
-    return float(round(combined, 2)), label
+    # --- Volatility (last lookback returns std) ---
+    returns = close.pct_change()
+    vol = float(returns.rolling(lookback).std().iloc[-1])
 
-SECTOR_TICKERS = {
-    "Technology": ["AAPL", "MSFT", "NVDA"],
-    "Finance": ["JPM", "BAC", "GS"],
-    "Energy": ["XOM", "CVX", "BP"],
-    "Healthcare": ["JNJ", "PFE", "UNH"],
-}
+    # assume "normal" daily vol ~ 2%; higher → negative mood
+    target_vol = 0.02
+    if vol <= 0:
+        vol_score = 0.0
+    else:
+        vol_score = (target_vol - vol) / target_vol
+        # clamp to [-1, 1]
+        vol_score = max(-1.0, min(1.0, vol_score))
+
+    # --- Final price mood score ---
+    final = 0.5 * momentum_score + 0.3 * trend_score + 0.2 * vol_score
+    final = max(-1.0, min(1.0, final))  # clamp
+
+    return float(final)
 
 
-def compute_sector_mood(days: int = 120, news_sentiment: float = 0.0) -> dict:
+def _label_from_score(score: float) -> str:
     """
-    Returns a dictionary: sector -> mood_score (0-100 scale)
-    Combines: average sector price trend + global news sentiment.
+    Convert any mood score in [-1, 1] to a human-readable label.
     """
-    from core.data.prices import get_prices
-    import numpy as np
+    if score <= -0.5:
+        return "Bearish"
+    elif score <= -0.1:
+        return "Cautious"
+    elif score < 0.1:
+        return "Neutral"
+    elif score < 0.5:
+        return "Optimistic"
+    else:
+        return "Bullish"
 
-    sector_scores = {}
 
-    for sector, tickers in SECTOR_TICKERS.items():
-        trends = []
+def blend_mood(price_score: float, news_score: float):
+    """
+    Blend price-based score and news sentiment score into:
+        combined_score in [-1, 1] and a label.
 
-        for t in tickers:
-            try:
-                df = get_prices(t, days)
-                trend = df["Close"][-5:].pct_change().mean()
-                trends.append(trend)
-            except Exception:
-                continue
+    We trust prices slightly more than news; weights can be tuned later.
+    """
+    p = max(-1.0, min(1.0, float(price_score)))
+    n = max(-1.0, min(1.0, float(news_score)))
 
-        if not trends:
-            score = 50  # neutral if no data
-        else:
-            avg_trend = np.mean(trends)
-            score = 50 + avg_trend * 400 + news_sentiment * 20
-            score = max(0, min(100, score))
+    combined = 0.6 * p + 0.4 * n
+    combined = max(-1.0, min(1.0, combined))
 
-        sector_scores[sector] = round(score, 1)
-
-    return sector_scores
+    label = _label_from_score(combined)
+    return float(combined), label

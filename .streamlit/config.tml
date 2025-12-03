@@ -1,0 +1,13 @@
+[theme]
+base="light"
+primaryColor="#0052CC"        # Blue (fintech safe)
+backgroundColor="#ffffff"
+secondaryBackgroundColor="#f5f7fb"
+textColor="#0b1a33"
+font="sans serif"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
